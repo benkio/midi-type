@@ -1,17 +1,20 @@
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use midir::{Ignore, MidiInput};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 enum Action {
     Text(String),
-    Special(&'static str),
-    // Hotkey(Vec<&'static str>), // extend as needed
+    Key(String),
+    Hotkey(Vec<String>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -21,8 +24,128 @@ struct NoteEvent {
     vel: u8,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct Config {
+    /// MIDI input port name (substring match). CLI --port overrides this.
+    port: Option<String>,
+    /// Minimum velocity to accept (default: 1).
+    min_velocity: Option<u8>,
+    /// Only accept events from this MIDI channel (0-15). Default: any.
+    channel: Option<u8>,
+    /// Debounce same-note events within this window (default: 80).
+    debounce_ms: Option<u64>,
+    /// Note number (as string key) -> action.
+    #[serde(default)]
+    mappings: HashMap<String, MappingValue>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MappingValue {
+    /// Shorthand: "a" means type text "a".
+    Text(String),
+    /// Detailed form: { "text": "..." } | { "key": "enter" } | { "hotkey": ["ctrl","c"] }
+    Detailed(DetailedMapping),
+}
+
+#[derive(Debug, Deserialize)]
+struct DetailedMapping {
+    text: Option<String>,
+    key: Option<String>,
+    hotkey: Option<Vec<String>>,
+}
+
 fn usage() {
-    eprintln!("Usage: midi-type [--list] [--learn] [--port <name-substring>]");
+    eprintln!("midi-type - MIDI to keyboard bridge");
+    eprintln!();
+    eprintln!("Usage:");
+    eprintln!("  midi-type [--config <file>] [--port <name-substring>] [--learn] [--list]");
+    eprintln!();
+    eprintln!("Options:");
+    eprintln!("  --config <file>   JSON config file (mappings, port, filters)");
+    eprintln!("  --port <name>    MIDI input port name substring (overrides config)");
+    eprintln!("  --learn           Print incoming note events (no typing)");
+    eprintln!("  --list            List MIDI input ports and exit");
+    eprintln!("  --help            Show this help");
+}
+
+fn parse_args() -> Result<(bool, bool, Option<String>, Option<String>), Box<dyn Error>> {
+    let mut list = false;
+    let mut learn = false;
+    let mut port: Option<String> = None;
+    let mut config: Option<String> = None;
+
+    let mut it = env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--learn" => learn = true,
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            "--port" => {
+                port = Some(it.next().ok_or("--port requires a value")?);
+            }
+            "--config" => {
+                config = Some(it.next().ok_or("--config requires a value")?);
+            }
+            other => return Err(format!("unknown argument: {other}").into()),
+        }
+    }
+    Ok((list, learn, port, config))
+}
+
+fn load_config(path: Option<&str>) -> Result<(Config, Option<String>), Box<dyn Error>> {
+    if let Some(path) = path {
+        let content =
+            fs::read_to_string(path).map_err(|e| format!("failed to read config {path}: {e}"))?;
+        let cfg: Config = serde_json::from_str(&content)
+            .map_err(|e| format!("failed to parse config {path}: {e}"))?;
+        return Ok((cfg, Some(path.to_string())));
+    }
+
+    // Default locations (first found wins).
+    let candidates = ["mapping.json", "midi-type.json", "midi-type.config.json"];
+    for c in candidates {
+        if Path::new(c).exists() {
+            let content = fs::read_to_string(c)?;
+            let cfg: Config = serde_json::from_str(&content)
+                .map_err(|e| format!("failed to parse config {c}: {e}"))?;
+            return Ok((cfg, Some(c.to_string())));
+        }
+    }
+    Ok((Config::default(), None))
+}
+
+fn mapping_to_action(v: &MappingValue) -> Result<Action, Box<dyn Error>> {
+    match v {
+        MappingValue::Text(s) => Ok(Action::Text(s.clone())),
+        MappingValue::Detailed(d) => match (&d.text, &d.key, &d.hotkey) {
+            (Some(t), None, None) => Ok(Action::Text(t.clone())),
+            (None, Some(k), None) => Ok(Action::Key(k.clone())),
+            (None, None, Some(keys)) => {
+                if keys.is_empty() {
+                    return Err("hotkey must not be empty".into());
+                }
+                Ok(Action::Hotkey(keys.clone()))
+            }
+            _ => Err("mapping must have exactly one of: text, key, hotkey".into()),
+        },
+    }
+}
+
+fn build_mappings(cfg: &Config) -> Result<HashMap<u8, Action>, Box<dyn Error>> {
+    let mut out = HashMap::new();
+    for (k, v) in &cfg.mappings {
+        let note: u8 = k
+            .parse()
+            .map_err(|_| format!("mapping key {k:?} is not a valid MIDI note number (0-127)"))?;
+        let action =
+            mapping_to_action(v).map_err(|e| format!("invalid mapping for note {note}: {e}"))?;
+        out.insert(note, action);
+    }
+    Ok(out)
 }
 
 fn special_key(name: &str) -> Option<Key> {
@@ -33,10 +156,31 @@ fn special_key(name: &str) -> Option<Key> {
         "backspace" => Some(Key::Backspace),
         "delete" => Some(Key::Delete),
         "esc" | "escape" => Some(Key::Escape),
-        "up" => Some(Key::UpArrow),
-        "down" => Some(Key::DownArrow),
-        "left" => Some(Key::LeftArrow),
-        "right" => Some(Key::RightArrow),
+        "up" | "uparrow" => Some(Key::UpArrow),
+        "down" | "downarrow" => Some(Key::DownArrow),
+        "left" | "leftarrow" => Some(Key::LeftArrow),
+        "right" | "rightarrow" => Some(Key::RightArrow),
+        "home" => Some(Key::Home),
+        "end" => Some(Key::End),
+        "pageup" => Some(Key::PageUp),
+        "pagedown" => Some(Key::PageDown),
+        "shift" => Some(Key::Shift),
+        "ctrl" | "control" => Some(Key::Control),
+        "alt" | "option" => Some(Key::Alt),
+        "meta" | "cmd" | "command" | "super" | "win" | "windows" => Some(Key::Meta),
+        "capslock" => Some(Key::CapsLock),
+        "f1" => Some(Key::F1),
+        "f2" => Some(Key::F2),
+        "f3" => Some(Key::F3),
+        "f4" => Some(Key::F4),
+        "f5" => Some(Key::F5),
+        "f6" => Some(Key::F6),
+        "f7" => Some(Key::F7),
+        "f8" => Some(Key::F8),
+        "f9" => Some(Key::F9),
+        "f10" => Some(Key::F10),
+        "f11" => Some(Key::F11),
+        "f12" => Some(Key::F12),
         _ => None,
     }
 }
@@ -44,13 +188,43 @@ fn special_key(name: &str) -> Option<Key> {
 fn emit(enigo: &mut Enigo, action: &Action) {
     let res = match action {
         Action::Text(s) => enigo.text(s),
-        Action::Special(name) => {
+        Action::Key(name) => {
             if let Some(k) = special_key(name) {
                 enigo.key(k, Direction::Click)
+            } else if name.chars().count() == 1 {
+                // Fall back to typing a single character.
+                enigo.text(name)
             } else {
-                eprintln!("unknown special key: {name}");
+                eprintln!("unknown key name: {name}");
                 Ok(())
             }
+        }
+        Action::Hotkey(keys) => {
+            let mut resolved: Vec<Key> = Vec::new();
+            for k in keys {
+                if let Some(sk) = special_key(k) {
+                    resolved.push(sk);
+                } else if k.chars().count() == 1 {
+                    resolved.push(Key::Unicode(k.chars().next().unwrap()));
+                } else {
+                    eprintln!("unknown hotkey key name: {k}");
+                    return;
+                }
+            }
+            // Press in order, release in reverse.
+            for k in &resolved {
+                if let Err(e) = enigo.key(*k, Direction::Press) {
+                    eprintln!("key press error: {e:?}");
+                    return;
+                }
+            }
+            for k in resolved.iter().rev() {
+                if let Err(e) = enigo.key(*k, Direction::Release) {
+                    eprintln!("key release error: {e:?}");
+                    return;
+                }
+            }
+            Ok(())
         }
     };
     if let Err(e) = res {
@@ -58,7 +232,10 @@ fn emit(enigo: &mut Enigo, action: &Action) {
     }
 }
 
-fn pick_port(midi_in: &MidiInput, hint: Option<&str>) -> Result<midir::MidiInputPort, Box<dyn Error>> {
+fn pick_port(
+    midi_in: &MidiInput,
+    hint: Option<&str>,
+) -> Result<midir::MidiInputPort, Box<dyn Error>> {
     let ports = midi_in.ports();
     if ports.is_empty() {
         return Err("No MIDI input ports found".into());
@@ -87,17 +264,8 @@ fn pick_port(midi_in: &MidiInput, hint: Option<&str>) -> Result<midir::MidiInput
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let list = args.iter().any(|a| a == "--list");
-    let learn = args.iter().any(|a| a == "--learn");
-    let port_hint = args
-        .windows(2)
-        .find(|w| w[0] == "--port")
-        .map(|w| w[1].as_str());
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-        return Ok(());
-    }
+    let (list, learn, port_arg, config_arg) = parse_args()?;
+    let (cfg, config_path) = load_config(config_arg.as_deref())?;
 
     let mut midi_in = MidiInput::new("midi-type")?;
     midi_in.ignore(Ignore::None);
@@ -109,30 +277,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let port_hint = port_arg.as_deref().or(cfg.port.as_deref());
     let port = pick_port(&midi_in, port_hint)?;
-    let port_name = midi_in.port_name(&port).unwrap_or_else(|_| "(unknown)".into());
+    let port_name = midi_in
+        .port_name(&port)
+        .unwrap_or_else(|_| "(unknown)".into());
 
-    // --- CONFIG: fill this in using --learn ---
-    // Map MIDI note number -> action.
-    let mut map: HashMap<u8, Action> = HashMap::new();
-    // Examples (replace with your real mappings):
-    // map.insert(64, Action::Text("a".into()));
-    // map.insert(59, Action::Text("b".into()));
-    // map.insert(55, Action::Special("space"));
-    // map.insert(40, Action::Special("enter"));
-
-    // Optional filters
-    let min_velocity: u8 = 1;
-    let only_channel: Option<u8> = None; // Some(0) for channel 0 only
-    let debounce = Duration::from_millis(80);
+    let map = build_mappings(&cfg)?;
+    let min_velocity: u8 = cfg.min_velocity.unwrap_or(1);
+    let only_channel: Option<u8> = cfg.channel;
+    let debounce = Duration::from_millis(cfg.debounce_ms.unwrap_or(80));
 
     println!("Listening on: {port_name}");
+    match &config_path {
+        Some(p) => println!("Config: {p} ({} mapping(s))", map.len()),
+        None => println!("Config: (none) - run with --learn, then create a config JSON"),
+    }
     if learn {
         println!("LEARN mode: press controller keys/pads; Ctrl+C to quit.");
+        println!("Tip: use the printed note numbers in your config's \"mappings\".");
     } else {
         println!("Typing mode: Ctrl+C to quit. Unmapped notes will be printed.");
         if map.is_empty() {
-            println!("WARNING: mapping is empty. Run with --learn, then edit src/main.rs.");
+            println!("WARNING: no mappings loaded. Run with --learn and/or pass --config <file>.");
         }
     }
     io::stdout().flush().ok();
