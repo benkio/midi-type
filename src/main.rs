@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::io::{self, Write};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -11,6 +12,13 @@ enum Action {
     Text(String),
     Special(&'static str),
     // Hotkey(Vec<&'static str>), // extend as needed
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteEvent {
+    channel: u8,
+    note: u8,
+    vel: u8,
 }
 
 fn usage() {
@@ -91,7 +99,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let midi_in = MidiInput::new("midi-type")?;
+    let mut midi_in = MidiInput::new("midi-type")?;
+    midi_in.ignore(Ignore::None);
+
     if list {
         for p in midi_in.ports() {
             println!("{}", midi_in.port_name(&p).unwrap_or_default());
@@ -127,9 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     io::stdout().flush().ok();
 
-    let mut enigo = Enigo::new(&Settings::default())?;
-    let mut last_hit: HashMap<u8, Instant> = HashMap::new();
-
+    let (tx, rx) = mpsc::channel::<NoteEvent>();
     let _conn = midi_in.connect(
         &port,
         "midi-type-in",
@@ -155,30 +163,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return;
                 }
             }
-
-            let now = Instant::now();
-            if let Some(prev) = last_hit.get(&note) {
-                if now.duration_since(*prev) < debounce {
-                    return;
-                }
-            }
-            last_hit.insert(note, now);
-
-            match map.get(&note) {
-                Some(action) => {
-                    println!("note_on ch={channel} note={note} vel={vel} -> {:?}", action);
-                    emit(&mut enigo, action);
-                }
-                None => {
-                    println!("note_on ch={channel} note={note} vel={vel} -> unmapped");
-                }
-            }
+            let _ = tx.send(NoteEvent { channel, note, vel });
         },
         (),
     )?;
 
-    // Keep process alive until Ctrl+C.
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
+    // Key injection happens on the main thread (Enigo is not Send on macOS).
+    let mut enigo = Enigo::new(&Settings::default())?;
+    let mut last_hit: HashMap<u8, Instant> = HashMap::new();
+
+    for ev in rx {
+        let now = Instant::now();
+        if let Some(prev) = last_hit.get(&ev.note) {
+            if now.duration_since(*prev) < debounce {
+                continue;
+            }
+        }
+        last_hit.insert(ev.note, now);
+
+        match map.get(&ev.note) {
+            Some(action) => {
+                println!(
+                    "note_on ch={} note={} vel={} -> {:?}",
+                    ev.channel, ev.note, ev.vel, action
+                );
+                io::stdout().flush().ok();
+                if !learn {
+                    emit(&mut enigo, action);
+                }
+            }
+            None => {
+                println!(
+                    "note_on ch={} note={} vel={} -> unmapped",
+                    ev.channel, ev.note, ev.vel
+                );
+                io::stdout().flush().ok();
+            }
+        }
     }
+
+    Ok(())
 }
