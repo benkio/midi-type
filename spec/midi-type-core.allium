@@ -1,0 +1,317 @@
+-- allium: 3
+-- midi-type-core.allium
+
+-- Scope: MIDI controller -> keyboard bridge (any controller)
+-- Includes: note events, mappings (text / key / hotkey / hold-modifier),
+--           velocity floor, channel filter, debounce, held modifiers,
+--           hold timeout, startup permission check, live mapping reload,
+--           disconnect behaviour
+-- Excludes:
+--   - OS key-injection mechanics (a permission check is assumed to exist)
+--   - MIDI transport / port drivers
+--   - Controller-specific quirks (see midi-type-guitar.allium)
+--   - Chord mappings (deferred, see open questions)
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+enum Modifier { shift | ctrl | alt | meta }
+
+enum ActionKind { text | key | hotkey | hold }
+
+enum SessionMode { typing | learn }
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+entity Session {
+    mode: SessionMode
+    status: starting | running | stopped
+    channel_filter: Integer?          -- 0-15; absent = accept any channel
+    can_inject_keys: Boolean          -- OS permission to type (e.g. macOS Accessibility)
+
+    mappings: Mapping with session = this
+    held: HeldModifier with session = this
+    held_modifiers: held -> modifier
+
+    transitions status {
+        starting -> running
+        starting -> stopped
+        running -> stopped
+        terminal: stopped
+    }
+
+    invariant ChannelFilterInRange {
+        channel_filter != null implies (channel_filter >= 0 and channel_filter <= 15)
+    }
+}
+
+-- channel = null means "any channel". An exact channel:note mapping wins
+-- over a note-only mapping for the same note.
+entity Mapping {
+    session: Session
+    channel: Integer?
+    note: Integer
+    kind: ActionKind
+    text: String when kind = text
+    keys: List<String> when kind = key | hotkey
+    modifier: Modifier when kind = hold
+
+    invariant NoteInRange {
+        note >= 0 and note <= 127
+    }
+}
+
+-- A modifier that is logically held down because its note is down.
+entity HeldModifier {
+    session: Session
+    channel: Integer
+    note: Integer
+    modifier: Modifier
+    last_activity_at: Timestamp
+}
+
+-- Last time an event for this (channel, note) passed the filters.
+entity DebounceMark {
+    session: Session
+    channel: Integer
+    note: Integer
+    last_accepted_at: Timestamp
+}
+
+entity NoteEvent {
+    session: Session
+    kind: on | off
+    channel: Integer
+    note: Integer
+    velocity: Integer
+    received_at: Timestamp
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+config {
+    -- Note-on events with velocity <= velocity_floor are ignored.
+    -- Note-offs are never filtered, so a soft release cannot leave a
+    -- modifier stuck.
+    velocity_floor: Integer = 1
+
+    -- Repeat note-ons on the same (channel, note) inside this window are ignored.
+    debounce: Duration = 80.milliseconds
+
+    -- A held modifier with no activity for this long is released.
+    hold_timeout: Duration = 30.seconds
+
+    -- Notes dropped before anything else (controller-specific noise).
+    -- Layers on top of core set this.
+    ignored_notes: Set<Integer> = {}
+}
+
+------------------------------------------------------------
+-- Black boxes
+------------------------------------------------------------
+
+-- Resolves the mapping for a note. Exact (channel, note) beats note-only.
+-- ResolveMapping.for(session, channel, note) -> Mapping?
+
+------------------------------------------------------------
+-- Rules: startup and shutdown
+------------------------------------------------------------
+
+rule StartTypingMode {
+    when: StartRequested(session)
+    requires: session.status = starting
+    requires: session.mode = typing
+    requires: session.can_inject_keys
+    ensures: session.status = running
+}
+
+-- Typing mode refuses to start without key-injection permission and tells
+-- the user which permission is missing. Learn mode never needs it.
+rule RefuseTypingModeWithoutPermission {
+    when: StartRequested(session)
+    requires: session.status = starting
+    requires: session.mode = typing
+    requires: not session.can_inject_keys
+    ensures: session.status = stopped
+    ensures: UserNotified(about: key_injection_permission_missing)
+}
+
+rule StartLearnMode {
+    when: StartRequested(session)
+    requires: session.status = starting
+    requires: session.mode = learn
+    ensures: session.status = running
+}
+
+-- The tool does not reconnect: it releases every held modifier, tells the
+-- user, and exits.
+rule DeviceDisconnects {
+    when: DeviceDisconnected(session)
+    requires: session.status = running
+    ensures:
+        for h in session.held:
+            not exists h
+    ensures: UserNotified(about: device_disconnected)
+    ensures: session.status = stopped
+}
+
+------------------------------------------------------------
+-- Rules: note events
+------------------------------------------------------------
+
+rule NoteStarts {
+    when: event: NoteEvent.created
+    requires: event.kind = on
+    requires: event.session.status = running
+    requires: event.note not in config.ignored_notes
+    requires: event.session.channel_filter = null
+        or event.session.channel_filter = event.channel
+    requires: event.velocity > config.velocity_floor
+    let session = event.session
+    let mark = DebounceMark{session, channel: event.channel, note: event.note}
+    requires: mark = null or mark.last_accepted_at + config.debounce <= event.received_at
+    let mapping = ResolveMapping.for(session, event.channel, event.note)
+    requires: mapping != null
+    requires: mapping.kind != hold
+    ensures: DebounceMarked(session: session, channel: event.channel, note: event.note, at: event.received_at)
+    -- Fired exactly once, at note start. Nothing repeats while the note rings.
+    -- Held modifiers apply to the typed action (Shift held + "a" types Shift+a).
+    ensures: ActionFired(
+        session: session,
+        mapping: mapping,
+        modifiers: session.held_modifiers,
+        typed: session.mode = typing
+    )
+    -- Any key fired while a modifier is held restarts that modifier's timeout.
+    ensures:
+        for h in session.held:
+            h.last_activity_at = event.received_at
+}
+
+rule HoldNoteStarts {
+    when: event: NoteEvent.created
+    requires: event.kind = on
+    requires: event.session.status = running
+    requires: event.note not in config.ignored_notes
+    requires: event.session.channel_filter = null
+        or event.session.channel_filter = event.channel
+    requires: event.velocity > config.velocity_floor
+    let session = event.session
+    let mark = DebounceMark{session, channel: event.channel, note: event.note}
+    requires: mark = null or mark.last_accepted_at + config.debounce <= event.received_at
+    let mapping = ResolveMapping.for(session, event.channel, event.note)
+    requires: mapping != null
+    requires: mapping.kind = hold
+    ensures: DebounceMarked(session: session, channel: event.channel, note: event.note, at: event.received_at)
+    ensures: HeldModifier.created(
+        session: session,
+        channel: event.channel,
+        note: event.note,
+        modifier: mapping.modifier,
+        last_activity_at: event.received_at
+    )
+}
+
+rule HoldNoteEnds {
+    when: event: NoteEvent.created
+    requires: event.kind = off
+    requires: event.session.status = running
+    let held = HeldModifier{session: event.session, channel: event.channel, note: event.note}
+    requires: held != null
+    ensures: not exists held
+    ensures: ModifierReleased(session: event.session, modifier: held.modifier, cause: note_off)
+}
+
+rule UnmappedNote {
+    when: event: NoteEvent.created
+    requires: event.kind = on
+    requires: event.session.status = running
+    requires: event.note not in config.ignored_notes
+    requires: event.velocity > config.velocity_floor
+    requires: ResolveMapping.for(event.session, event.channel, event.note) = null
+    ensures: UserNotified(about: unmapped_note, note: event.note, channel: event.channel)
+}
+
+rule HoldTimesOut {
+    when: held: HeldModifier.last_activity_at + config.hold_timeout <= now
+    requires: held.session.status = running
+    ensures: not exists held
+    ensures: ModifierReleased(session: held.session, modifier: held.modifier, cause: timeout)
+}
+
+------------------------------------------------------------
+-- Rules: live mapping reload
+------------------------------------------------------------
+
+-- Held modifiers are untouched by a reload; a held note's release still works
+-- even if its mapping disappears from the new file.
+rule MappingFileChanged {
+    when: MappingFileChanged(session, new_mappings, valid)
+    requires: session.status = running
+    requires: valid
+    ensures:
+        for m in session.mappings:
+            not exists m
+    ensures:
+        for m in new_mappings:
+            Mapping.created(
+                session: session,
+                channel: m.channel,
+                note: m.note,
+                kind: m.kind
+            )
+}
+
+-- An invalid file never interrupts a typing session: the old mappings stay.
+rule InvalidMappingFileKept {
+    when: MappingFileChanged(session, new_mappings, valid)
+    requires: session.status = running
+    requires: not valid
+    ensures: UserNotified(about: mapping_file_invalid)
+}
+
+------------------------------------------------------------
+-- Actors and surfaces
+------------------------------------------------------------
+
+actor Host {
+    identified_by: Session where status != stopped
+}
+
+surface ControllerBridge {
+    facing host: Host
+
+    provides:
+        StartRequested(host)
+        DeviceDisconnected(host)
+        MappingFileChanged(host, new_mappings, valid)
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+invariant NoStuckKeys {
+    -- Keys pressed to perform an action (its modifiers and hotkey keys) are
+    -- always released, even if the action fails partway.
+    true
+}
+
+invariant HeldModifiersOnlyWhileRunning {
+    for h in HeldModifiers:
+        h.session.status = running
+}
+
+------------------------------------------------------------
+-- Open questions
+------------------------------------------------------------
+
+open question "Chords: a defined chord replaces its notes; any other group of notes is typed as single notes. Deferred, not built."
+open question "Are chords core or guitar-layer?"
+open question "Confirm hold_timeout default of 30 seconds."
+open question "Should ignored events (debounced, below floor, filtered) ever be reported? Today they are silent."

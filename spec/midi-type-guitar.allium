@@ -1,0 +1,42 @@
+-- allium: 3
+-- midi-type-guitar.allium
+
+-- Scope: AeroBand MIDI guitar layer on top of midi-type-core
+-- Includes: device chatter filtering, string-to-channel identity, typing layouts
+-- Excludes: anything that applies to every controller (see core)
+-- Dependencies: midi-type-core.allium
+
+use "./midi-type-core.allium" as core
+
+-- Note 0 is chatter the guitar sends constantly; the core drops it before
+-- anything else.
+core/config {
+    ignored_notes: { 0 }
+}
+
+-- The guitar reports each string on its own MIDI channel, so the same pitch on
+-- two strings is two different keys: guitar layouts use "channel:note" mappings.
+-- Open strings seen so far (channel 1 not yet observed).
+value GuitarString {
+    channel: Integer
+    open_note: Integer
+}
+
+default GuitarString string_0 = { channel: 0, open_note: 40 }
+default GuitarString string_2 = { channel: 2, open_note: 50 }
+default GuitarString string_3 = { channel: 3, open_note: 55 }
+default GuitarString string_4 = { channel: 4, open_note: 59 }
+default GuitarString string_5 = { channel: 5, open_note: 64 }
+
+------------------------------------------------------------
+-- Deferred specifications
+------------------------------------------------------------
+
+deferred DvorakLayout    -- see: mapping.dvorak.json (typing layout, still a working draft)
+
+------------------------------------------------------------
+-- Open questions
+------------------------------------------------------------
+
+open question "Which channel does the string between channels 0 and 2 use, and what is its open note?"
+open question "Guitar-specific: should chord shapes (not just pitch classes) identify chords?"
