@@ -3,11 +3,10 @@
   "min_velocity": 1,
   "debounce_ms": 80,
   "mappings": {
-    "40": { "key": "enter" },
-    "55": { "text": " " },
-    "59": { "text": "a" },
-    "63": { "text": "b" },
-    "64": { "key": "space" },
-    "65": { "hotkey": ["meta", "c"] }
+    "5:64": { "key": "space" },
+    "4:59": { "text": "a" },
+    "3:55": { "text": "b" },
+    "0:40": { "key": "enter" },
+    "5:65": { "hotkey": ["meta", "c"] }
   }
 }

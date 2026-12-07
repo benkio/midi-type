@@ -31,10 +31,12 @@ struct Config {
     /// Minimum velocity to accept (default: 1).
     min_velocity: Option<u8>,
     /// Only accept events from this MIDI channel (0-15). Default: any.
+    /// Note: per-mapping "channel:note" keys also filter by channel.
     channel: Option<u8>,
     /// Debounce same-note events within this window (default: 80).
     debounce_ms: Option<u64>,
-    /// Note number (as string key) -> action.
+    /// Mapping key -> action.
+    /// Keys: "note" (any channel) or "channel:note" (specific channel), e.g. "64" or "5:64".
     #[serde(default)]
     mappings: HashMap<String, MappingValue>,
 }
@@ -53,6 +55,12 @@ struct DetailedMapping {
     text: Option<String>,
     key: Option<String>,
     hotkey: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct MappingKey {
+    channel: Option<u8>, // None = match any channel
+    note: u8,
 }
 
 fn usage() {
@@ -118,6 +126,41 @@ fn load_config(path: Option<&str>) -> Result<(Config, Option<String>), Box<dyn E
     Ok((Config::default(), None))
 }
 
+fn parse_mapping_key(raw: &str) -> Result<MappingKey, Box<dyn Error>> {
+    let s = raw.trim();
+    if let Some((ch, note)) = s.split_once(':') {
+        let channel: u8 = ch
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid channel in mapping key {raw:?}"))?;
+        let note: u8 = note
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid note in mapping key {raw:?}"))?;
+        if channel > 15 {
+            return Err(format!("channel out of range in {raw:?} (expected 0-15)").into());
+        }
+        if note > 127 {
+            return Err(format!("note out of range in {raw:?} (expected 0-127)").into());
+        }
+        return Ok(MappingKey {
+            channel: Some(channel),
+            note,
+        });
+    }
+
+    let note: u8 = s.parse().map_err(|_| {
+        format!("mapping key {raw:?} is not a valid note or channel:note (e.g. \"64\" or \"5:64\")")
+    })?;
+    if note > 127 {
+        return Err(format!("note out of range in {raw:?} (expected 0-127)").into());
+    }
+    Ok(MappingKey {
+        channel: None,
+        note,
+    })
+}
+
 fn mapping_to_action(v: &MappingValue) -> Result<Action, Box<dyn Error>> {
     match v {
         MappingValue::Text(s) => Ok(Action::Text(s.clone())),
@@ -135,17 +178,25 @@ fn mapping_to_action(v: &MappingValue) -> Result<Action, Box<dyn Error>> {
     }
 }
 
-fn build_mappings(cfg: &Config) -> Result<HashMap<u8, Action>, Box<dyn Error>> {
-    let mut out = HashMap::new();
+fn build_mappings(
+    cfg: &Config,
+) -> Result<(HashMap<(u8, u8), Action>, HashMap<u8, Action>), Box<dyn Error>> {
+    let mut by_channel: HashMap<(u8, u8), Action> = HashMap::new();
+    let mut any_channel: HashMap<u8, Action> = HashMap::new();
     for (k, v) in &cfg.mappings {
-        let note: u8 = k
-            .parse()
-            .map_err(|_| format!("mapping key {k:?} is not a valid MIDI note number (0-127)"))?;
+        let mk = parse_mapping_key(k)?;
         let action =
-            mapping_to_action(v).map_err(|e| format!("invalid mapping for note {note}: {e}"))?;
-        out.insert(note, action);
+            mapping_to_action(v).map_err(|e| format!("invalid mapping for key {k:?}: {e}"))?;
+        match mk.channel {
+            Some(ch) => {
+                by_channel.insert((ch, mk.note), action);
+            }
+            None => {
+                any_channel.insert(mk.note, action);
+            }
+        }
     }
-    Ok(out)
+    Ok((by_channel, any_channel))
 }
 
 fn special_key(name: &str) -> Option<Key> {
@@ -283,22 +334,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .port_name(&port)
         .unwrap_or_else(|_| "(unknown)".into());
 
-    let map = build_mappings(&cfg)?;
+    let (by_channel, any_channel) = build_mappings(&cfg)?;
     let min_velocity: u8 = cfg.min_velocity.unwrap_or(1);
     let only_channel: Option<u8> = cfg.channel;
     let debounce = Duration::from_millis(cfg.debounce_ms.unwrap_or(80));
+    let mapping_count = by_channel.len() + any_channel.len();
 
     println!("Listening on: {port_name}");
     match &config_path {
-        Some(p) => println!("Config: {p} ({} mapping(s))", map.len()),
+        Some(p) => println!("Config: {p} ({mapping_count} mapping(s))"),
         None => println!("Config: (none) - run with --learn, then create a config JSON"),
     }
     if learn {
         println!("LEARN mode: press controller keys/pads; Ctrl+C to quit.");
-        println!("Tip: use the printed note numbers in your config's \"mappings\".");
+        println!("Tip: use \"channel:note\" keys in mappings (e.g. \"5:64\").");
     } else {
         println!("Typing mode: Ctrl+C to quit. Unmapped notes will be printed.");
-        if map.is_empty() {
+        if mapping_count == 0 {
             println!("WARNING: no mappings loaded. Run with --learn and/or pass --config <file>.");
         }
     }
@@ -337,22 +389,27 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Key injection happens on the main thread (Enigo is not Send on macOS).
     let mut enigo = Enigo::new(&Settings::default())?;
-    let mut last_hit: HashMap<u8, Instant> = HashMap::new();
+    let mut last_hit: HashMap<(u8, u8), Instant> = HashMap::new();
 
     for ev in rx {
         let now = Instant::now();
-        if let Some(prev) = last_hit.get(&ev.note) {
+        let debounce_key = (ev.channel, ev.note);
+        if let Some(prev) = last_hit.get(&debounce_key) {
             if now.duration_since(*prev) < debounce {
                 continue;
             }
         }
-        last_hit.insert(ev.note, now);
+        last_hit.insert(debounce_key, now);
 
-        match map.get(&ev.note) {
+        let action = by_channel
+            .get(&(ev.channel, ev.note))
+            .or_else(|| any_channel.get(&ev.note));
+
+        match action {
             Some(action) => {
                 println!(
-                    "note_on ch={} note={} vel={} -> {:?}",
-                    ev.channel, ev.note, ev.vel, action
+                    "note_on ch={} note={} vel={} (key \"{}:{}\") -> {:?}",
+                    ev.channel, ev.note, ev.vel, ev.channel, ev.note, action
                 );
                 io::stdout().flush().ok();
                 if !learn {
@@ -361,8 +418,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             None => {
                 println!(
-                    "note_on ch={} note={} vel={} -> unmapped",
-                    ev.channel, ev.note, ev.vel
+                    "note_on ch={} note={} vel={} (key \"{}:{}\") -> unmapped",
+                    ev.channel, ev.note, ev.vel, ev.channel, ev.note
                 );
                 io::stdout().flush().ok();
             }
