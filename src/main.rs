@@ -15,13 +15,21 @@ enum Action {
     Text(String),
     Key(String),
     Hotkey(Vec<String>),
+    Hold(String), // modifier hold: "shift", "ctrl", "alt", "meta"
 }
 
 #[derive(Clone, Copy, Debug)]
 struct NoteEvent {
+    kind: NoteEventKind,
     channel: u8,
     note: u8,
     vel: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteEventKind {
+    On,
+    Off,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -55,6 +63,8 @@ struct DetailedMapping {
     text: Option<String>,
     key: Option<String>,
     hotkey: Option<Vec<String>>,
+    /// Hold a modifier while the note is held down: "shift", "ctrl", "alt", "meta"
+    hold: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -164,16 +174,27 @@ fn parse_mapping_key(raw: &str) -> Result<MappingKey, Box<dyn Error>> {
 fn mapping_to_action(v: &MappingValue) -> Result<Action, Box<dyn Error>> {
     match v {
         MappingValue::Text(s) => Ok(Action::Text(s.clone())),
-        MappingValue::Detailed(d) => match (&d.text, &d.key, &d.hotkey) {
-            (Some(t), None, None) => Ok(Action::Text(t.clone())),
-            (None, Some(k), None) => Ok(Action::Key(k.clone())),
-            (None, None, Some(keys)) => {
+        MappingValue::Detailed(d) => match (&d.text, &d.key, &d.hotkey, &d.hold) {
+            (Some(t), None, None, None) => Ok(Action::Text(t.clone())),
+            (None, Some(k), None, None) => Ok(Action::Key(k.clone())),
+            (None, None, Some(keys), None) => {
                 if keys.is_empty() {
                     return Err("hotkey must not be empty".into());
                 }
                 Ok(Action::Hotkey(keys.clone()))
             }
-            _ => Err("mapping must have exactly one of: text, key, hotkey".into()),
+            (None, None, None, Some(h)) => {
+                let name = h.to_lowercase();
+                match name.as_str() {
+                    "shift" | "ctrl" | "control" | "alt" | "option" | "meta" | "cmd"
+                    | "command" | "super" | "win" | "windows" => Ok(Action::Hold(name)),
+                    _ => Err(format!(
+                        "unsupported hold modifier {h:?} (supported: shift, ctrl, alt, meta)"
+                    )
+                    .into()),
+                }
+            }
+            _ => Err("mapping must have exactly one of: text, key, hotkey, hold".into()),
         },
     }
 }
@@ -238,13 +259,22 @@ fn special_key(name: &str) -> Option<Key> {
 
 fn emit(enigo: &mut Enigo, action: &Action) {
     let res = match action {
-        Action::Text(s) => enigo.text(s),
+        Action::Text(s) => {
+            if s.chars().count() == 1 {
+                // Single-char: emit as key so held modifiers (Shift/Ctrl/Meta) apply.
+                let c = s.chars().next().unwrap();
+                enigo.key(Key::Unicode(c), Direction::Click)
+            } else {
+                enigo.text(s)
+            }
+        }
         Action::Key(name) => {
             if let Some(k) = special_key(name) {
                 enigo.key(k, Direction::Click)
             } else if name.chars().count() == 1 {
                 // Fall back to typing a single character.
-                enigo.text(name)
+                let c = name.chars().next().unwrap();
+                enigo.key(Key::Unicode(c), Direction::Click)
             } else {
                 eprintln!("unknown key name: {name}");
                 Ok(())
@@ -277,9 +307,55 @@ fn emit(enigo: &mut Enigo, action: &Action) {
             }
             Ok(())
         }
+        Action::Hold(_) => {
+            // Handled by hold state machine in main loop.
+            Ok(())
+        }
     };
     if let Err(e) = res {
         eprintln!("key emit error: {e:?}");
+    }
+}
+
+fn modifier_key(name: &str) -> Option<Key> {
+    match name.to_lowercase().as_str() {
+        "shift" => Some(Key::Shift),
+        "ctrl" | "control" => Some(Key::Control),
+        "alt" | "option" => Some(Key::Alt),
+        "meta" | "cmd" | "command" | "super" | "win" | "windows" => Some(Key::Meta),
+        _ => None,
+    }
+}
+
+fn active_modifiers(held: &HashMap<(u8, u8), Key>) -> Vec<Key> {
+    let mut mods = Vec::new();
+    for k in [Key::Shift, Key::Control, Key::Alt, Key::Meta] {
+        if held.values().any(|v| *v == k) {
+            mods.push(k);
+        }
+    }
+    mods
+}
+
+fn emit_with_modifiers(enigo: &mut Enigo, action: &Action, mods: &[Key]) {
+    if mods.is_empty() {
+        emit(enigo, action);
+        return;
+    }
+
+    // Hold active modifiers, emit action, then release modifiers.
+    for k in mods {
+        if let Err(e) = enigo.key(*k, Direction::Press) {
+            eprintln!("modifier press error: {e:?}");
+            return;
+        }
+    }
+    emit(enigo, action);
+    for k in mods.iter().rev() {
+        if let Err(e) = enigo.key(*k, Direction::Release) {
+            eprintln!("modifier release error: {e:?}");
+            return;
+        }
     }
 }
 
@@ -371,9 +447,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             let note = msg[1];
             let vel = msg[2];
 
-            if status != 0x90 || vel <= min_velocity {
-                return;
-            }
             if note == 0 {
                 return; // noisy chatter seen on this device
             }
@@ -382,7 +455,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return;
                 }
             }
-            let _ = tx.send(NoteEvent { channel, note, vel });
+
+            let kind = match status {
+                0x90 if vel > 0 => NoteEventKind::On,
+                0x80 => NoteEventKind::Off,
+                0x90 => NoteEventKind::Off, // note_on with vel 0
+                _ => return,
+            };
+
+            if kind == NoteEventKind::On && vel <= min_velocity {
+                return;
+            }
+
+            let _ = tx.send(NoteEvent {
+                kind,
+                channel,
+                note,
+                vel,
+            });
         },
         (),
     )?;
@@ -390,30 +480,69 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Key injection happens on the main thread (Enigo is not Send on macOS).
     let mut enigo = Enigo::new(&Settings::default())?;
     let mut last_hit: HashMap<(u8, u8), Instant> = HashMap::new();
+    let mut held_mods: HashMap<(u8, u8), Key> = HashMap::new(); // held modifier notes
 
     for ev in rx {
+        let key = (ev.channel, ev.note);
+        let action = by_channel
+            .get(&key)
+            .or_else(|| any_channel.get(&ev.note))
+            .cloned();
+
+        if ev.kind == NoteEventKind::Off {
+            if held_mods.remove(&key).is_some() {
+                println!(
+                    "note_off ch={} note={} (key \"{}:{}\") -> modifier released",
+                    ev.channel, ev.note, ev.channel, ev.note
+                );
+                io::stdout().flush().ok();
+            }
+            continue;
+        }
+
         let now = Instant::now();
-        let debounce_key = (ev.channel, ev.note);
-        if let Some(prev) = last_hit.get(&debounce_key) {
+        if let Some(prev) = last_hit.get(&key) {
             if now.duration_since(*prev) < debounce {
                 continue;
             }
         }
-        last_hit.insert(debounce_key, now);
-
-        let action = by_channel
-            .get(&(ev.channel, ev.note))
-            .or_else(|| any_channel.get(&ev.note));
+        last_hit.insert(key, now);
 
         match action {
+            Some(Action::Hold(ref name)) => {
+                if let Some(k) = modifier_key(name) {
+                    held_mods.insert(key, k);
+                    println!(
+                        "note_on ch={} note={} vel={} (key \"{}:{}\") -> hold {:?}",
+                        ev.channel, ev.note, ev.vel, ev.channel, ev.note, name
+                    );
+                } else {
+                    println!(
+                        "note_on ch={} note={} vel={} (key \"{}:{}\") -> unknown hold {:?}",
+                        ev.channel, ev.note, ev.vel, ev.channel, ev.note, name
+                    );
+                }
+                io::stdout().flush().ok();
+            }
             Some(action) => {
+                let mods = active_modifiers(&held_mods);
                 println!(
-                    "note_on ch={} note={} vel={} (key \"{}:{}\") -> {:?}",
-                    ev.channel, ev.note, ev.vel, ev.channel, ev.note, action
+                    "note_on ch={} note={} vel={} (key \"{}:{}\") -> {:?}{}",
+                    ev.channel,
+                    ev.note,
+                    ev.vel,
+                    ev.channel,
+                    ev.note,
+                    action,
+                    if mods.is_empty() {
+                        ""
+                    } else {
+                        " (with held modifiers)"
+                    }
                 );
                 io::stdout().flush().ok();
                 if !learn {
-                    emit(&mut enigo, action);
+                    emit_with_modifiers(&mut enigo, &action, &mods);
                 }
             }
             None => {
