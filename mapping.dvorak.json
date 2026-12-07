@@ -2,6 +2,8 @@
   "port": "AeroBand Midi",
   "min_velocity": 1,
   "debounce_ms": 80,
+  "hold_timeout_ms": 30000,
+  "ignored_notes": [0],
   "mappings": {
     "0:40": {
       "hold": "meta"

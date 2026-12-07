@@ -43,6 +43,8 @@ Top-level fields:
 - `port` (string, optional): MIDI port name substring
 - `min_velocity` (number, optional, default `1`): ignores note_on with `vel <= min_velocity`
 - `debounce_ms` (number, optional, default `80`): debounce per `(channel,note)` for note_on actions
+- `hold_timeout_ms` (default `30000`): sliding timeout for held modifiers
+- `ignored_notes` (array, default none): notes dropped up front (AeroBand: `[0]`)
 - `channel` (number 0-15, optional): global channel filter
 - `mappings` (object): event key -> action
 
@@ -79,8 +81,12 @@ Implemented in `src/main.rs`:
 Caveats:
 - No true "sticky"/toggle layer mode; only physical hold while note is down
 - Depends on device sending note_off reliably
-- No timeout cleanup for stuck notes (could be added)
+- Stuck modifiers are released by `hold_timeout_ms` (sliding) and on device disconnect
 - Modifier behavior for symbols depends on OS/layout
+
+## Specs
+
+`spec/midi-type-core.allium` (any controller) and `spec/midi-type-guitar.allium` (guitar layer) describe intended behaviour. Check with `allium check spec/*.allium`.
 
 ## Files to know
 
@@ -89,6 +95,7 @@ Caveats:
 - `src/midi.rs` - raw MIDI decoding + velocity/channel filter (pure)
 - `src/engine.rs` - debounce + held-modifier state machine (pure; time injected)
 - `src/keys.rs` - key-name -> `enigo::Key`
+- `src/watch.rs` - mtime/len polling used for live config reload
 - `src/emit.rs` - key injection (modifiers always released on error)
 
 Run `cargo test` (unit tests cover all modules except `emit`, which needs a real keyboard).
@@ -150,7 +157,6 @@ cargo run -- --config ./mapping.dvorak.json --port "AeroBand Midi"
 
 1. **Chord mapping (feature request / issue):** map simultaneous note combinations (e.g. C major chord) to actions (e.g. `Ctrl+C`).
 2. Add a `--dry-run` mode (print actions, no key injection).
-3. Add optional stuck-note/modifier timeout safety.
 4. Add layer/toggle modifiers (if desired) in addition to hold.
 5. Add chord-matching tests once implemented (put the logic in `engine.rs`; it is already testable with an injected clock).
 
