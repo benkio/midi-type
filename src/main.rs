@@ -3,18 +3,20 @@ mod emit;
 mod engine;
 mod keys;
 mod midi;
+mod watch;
 
-use enigo::{Enigo, Settings};
+use enigo::{Enigo, NewConError, Settings};
 use midir::{Ignore, MidiInput, MidiInputPort};
 use std::env;
 use std::error::Error;
 use std::io::{self, Write};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use config::{build_mappings, load_config};
+use config::{build_mappings, load_config, load_mappings};
 use engine::{Engine, Outcome};
 use midi::{parse_message, Filter, NoteEvent};
+use watch::FileWatcher;
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -96,6 +98,33 @@ fn describe(ev: &NoteEvent) -> String {
     )
 }
 
+/// True while a port named `port_name` is still listed.
+fn device_present(names: &[String], port_name: &str) -> bool {
+    names.iter().any(|n| n == port_name)
+}
+
+fn port_names(midi_in: &MidiInput) -> Vec<String> {
+    midi_in
+        .ports()
+        .iter()
+        .map(|p| midi_in.port_name(p).unwrap_or_default())
+        .collect()
+}
+
+/// Create the key injector, turning a missing OS permission into a clear message.
+fn open_injector() -> Result<Enigo, Box<dyn Error>> {
+    Enigo::new(&Settings::default()).map_err(|e| match e {
+        NewConError::NoPermission => "key injection is not permitted. On macOS grant your \
+             terminal Accessibility access (System Settings -> Privacy & Security -> \
+             Accessibility) and try again. `--learn` works without it."
+            .into(),
+        other => format!("cannot initialise key injection: {other}").into(),
+    })
+}
+
+const TICK: Duration = Duration::from_millis(200);
+const DEVICE_CHECK_EVERY: Duration = Duration::from_secs(1);
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = parse_args(env::args().skip(1))?;
     if args.help {
@@ -108,8 +137,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     midi_in.ignore(Ignore::None);
 
     if args.list {
-        for p in midi_in.ports() {
-            println!("{}", midi_in.port_name(&p).unwrap_or_default());
+        for n in port_names(&midi_in) {
+            println!("{n}");
         }
         return Ok(());
     }
@@ -123,15 +152,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     let filter = Filter {
         min_velocity: cfg.min_velocity.unwrap_or(1),
         channel: cfg.channel,
+        ignored_notes: cfg.ignored_notes.clone().unwrap_or_default(),
     };
     let mut engine = Engine::new(
         mappings,
         Duration::from_millis(cfg.debounce_ms.unwrap_or(80)),
+        Duration::from_millis(cfg.hold_timeout_ms.unwrap_or(30_000)),
     );
+
+    // Typing mode needs OS permission to inject keys; refuse early if missing.
+    // Learn mode only prints, so it never needs it.
+    let mut enigo = if args.learn {
+        None
+    } else {
+        Some(open_injector()?)
+    };
 
     println!("Listening on: {port_name}");
     match &config_path {
-        Some(p) => println!("Config: {p} ({mapping_count} mapping(s))"),
+        Some(p) => println!("Config: {p} ({mapping_count} mapping(s), reloads on change)"),
         None => println!("Config: (none) - run with --learn, then create a config JSON"),
     }
     if args.learn {
@@ -157,45 +196,86 @@ fn main() -> Result<(), Box<dyn Error>> {
         (),
     )?;
 
-    // Key injection happens on the main thread (Enigo is not Send on macOS).
-    let mut enigo = Enigo::new(&Settings::default())?;
+    // `connect` consumed `midi_in`; a second handle lets us notice the port vanishing.
+    let watcher_in = MidiInput::new("midi-type-watch")?;
+    let mut config_watcher = config_path.as_deref().map(FileWatcher::new);
+    let mut last_device_check = Instant::now();
     let stdout = io::stdout();
 
-    for ev in rx {
-        let mut out = stdout.lock();
-        match engine.handle(ev, Instant::now()) {
-            Outcome::Ignored => continue,
-            Outcome::Released(_) => {
-                let _ = writeln!(
-                    out,
-                    "note_off ch={} note={} (key \"{}:{}\") -> modifier released",
-                    ev.channel, ev.note, ev.channel, ev.note
-                );
-            }
-            Outcome::Held(k) => {
-                let _ = writeln!(out, "{} -> hold {k:?}", describe(&ev));
-            }
-            Outcome::Unmapped => {
-                let _ = writeln!(out, "{} -> unmapped", describe(&ev));
-            }
-            Outcome::Fire { action, mods } => {
-                let _ = writeln!(
-                    out,
-                    "{} -> {action:?}{}",
-                    describe(&ev),
-                    if mods.is_empty() {
-                        ""
-                    } else {
-                        " (with held modifiers)"
+    loop {
+        // Key injection happens on this thread (Enigo is not Send on macOS).
+        match rx.recv_timeout(TICK) {
+            Ok(ev) => {
+                let mut out = stdout.lock();
+                match engine.handle(ev, Instant::now()) {
+                    Outcome::Ignored => continue,
+                    Outcome::Released(_) => {
+                        let _ = writeln!(
+                            out,
+                            "note_off ch={} note={} (key \"{}:{}\") -> modifier released",
+                            ev.channel, ev.note, ev.channel, ev.note
+                        );
                     }
-                );
+                    Outcome::Held(k) => {
+                        let _ = writeln!(out, "{} -> hold {k:?}", describe(&ev));
+                    }
+                    Outcome::Unmapped => {
+                        let _ = writeln!(out, "{} -> unmapped", describe(&ev));
+                    }
+                    Outcome::Fire { action, mods } => {
+                        let _ = writeln!(
+                            out,
+                            "{} -> {action:?}{}",
+                            describe(&ev),
+                            if mods.is_empty() {
+                                ""
+                            } else {
+                                " (with held modifiers)"
+                            }
+                        );
+                        let _ = out.flush();
+                        if let Some(enigo) = enigo.as_mut() {
+                            emit::emit(enigo, action, &mods);
+                        }
+                    }
+                }
                 let _ = out.flush();
-                if !args.learn {
-                    emit::emit(&mut enigo, action, &mods);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        let now = Instant::now();
+
+        for ((ch, note), modifier) in engine.expire(now) {
+            println!(
+                "hold ch={ch} note={note} (key \"{ch}:{note}\") -> modifier {modifier:?} released (timeout)"
+            );
+        }
+
+        if let (Some(w), Some(path)) = (config_watcher.as_mut(), config_path.as_deref()) {
+            if w.changed() {
+                match load_mappings(path) {
+                    Ok(m) => {
+                        println!("Config reloaded: {path} ({} mapping(s))", m.len());
+                        engine.replace_mappings(m);
+                    }
+                    Err(e) => eprintln!("Config reload failed, keeping previous mappings: {e}"),
                 }
             }
         }
-        let _ = out.flush();
+
+        if now.duration_since(last_device_check) >= DEVICE_CHECK_EVERY {
+            last_device_check = now;
+            if !device_present(&port_names(&watcher_in), &port_name) {
+                let released = engine.release_all();
+                eprintln!(
+                    "MIDI device {port_name:?} disconnected; released {} held modifier(s). Exiting.",
+                    released.len()
+                );
+                return Err(format!("device {port_name:?} disconnected").into());
+            }
+        }
     }
 
     Ok(())
@@ -228,6 +308,14 @@ mod tests {
         assert!(args(&["--port"]).is_err());
         assert!(args(&["--config"]).is_err());
         assert!(args(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn device_presence() {
+        let n = names(&["IAC Driver", "AeroBand Midi"]);
+        assert!(device_present(&n, "AeroBand Midi"));
+        assert!(!device_present(&n, "aeroband midi"));
+        assert!(!device_present(&[], "AeroBand Midi"));
     }
 
     #[test]

@@ -33,6 +33,11 @@ pub struct Config {
     pub channel: Option<u8>,
     /// Debounce same-note events within this window (default: 80).
     pub debounce_ms: Option<u64>,
+    /// A held modifier with no activity for this long is released (default: 30000).
+    /// Firing any key while it is held restarts the timer.
+    pub hold_timeout_ms: Option<u64>,
+    /// Notes dropped before anything else, e.g. controller chatter (default: none).
+    pub ignored_notes: Option<Vec<u8>>,
     /// Mapping key -> action.
     /// Keys: "note" (any channel) or "channel:note" (specific channel), e.g. "64" or "5:64".
     #[serde(default)]
@@ -106,7 +111,7 @@ pub fn load_config(path: Option<&str>) -> Result<(Config, Option<String>), Box<d
     let content =
         fs::read_to_string(path).map_err(|e| format!("failed to read config {path}: {e}"))?;
     let cfg = parse_config(&content).map_err(|e| format!("failed to parse config {path}: {e}"))?;
-    validate_channel(cfg.channel)?;
+    validate_config(&cfg)?;
     Ok((cfg, Some(path.to_string())))
 }
 
@@ -115,6 +120,25 @@ fn validate_channel(channel: Option<u8>) -> Result<(), Box<dyn Error>> {
         Some(c) if c > 15 => Err(format!("config channel {c} out of range (expected 0-15)").into()),
         _ => Ok(()),
     }
+}
+
+/// Check the non-mapping settings.
+pub fn validate_config(cfg: &Config) -> Result<(), Box<dyn Error>> {
+    validate_channel(cfg.channel)?;
+    if let Some(n) = cfg.ignored_notes.iter().flatten().find(|n| **n > 127) {
+        return Err(format!("ignored_notes entry {n} out of range (expected 0-127)").into());
+    }
+    Ok(())
+}
+
+/// Read, parse and fully validate a config file, returning its mappings.
+/// Used for live reload: any error leaves the caller's current mappings in place.
+pub fn load_mappings(path: &str) -> Result<Mappings, Box<dyn Error>> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read config {path}: {e}"))?;
+    let cfg = parse_config(&content).map_err(|e| format!("failed to parse config {path}: {e}"))?;
+    validate_config(&cfg)?;
+    build_mappings(&cfg)
 }
 
 pub fn parse_mapping_key(raw: &str) -> Result<MappingKey, Box<dyn Error>> {
@@ -287,6 +311,29 @@ mod tests {
         assert!(c.mappings.is_empty() && c.port.is_none());
         assert!(validate_channel(Some(15)).is_ok());
         assert!(validate_channel(Some(16)).is_err());
+    }
+
+    #[test]
+    fn validates_ignored_notes_and_new_settings() {
+        let c = cfg(r#"{"hold_timeout_ms":5000,"ignored_notes":[0,1]}"#);
+        assert_eq!(c.hold_timeout_ms, Some(5000));
+        assert!(validate_config(&c).is_ok());
+        assert!(validate_config(&cfg(r#"{"ignored_notes":[128]}"#)).is_err());
+        assert!(validate_config(&cfg(r#"{"channel":16}"#)).is_err());
+    }
+
+    #[test]
+    fn load_mappings_reports_errors_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("midi-type-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.json");
+        let bad = dir.join("bad.json");
+        std::fs::write(&ok, r#"{"mappings":{"1":"a"}}"#).unwrap();
+        std::fs::write(&bad, r#"{"mappings":{"1":{"key":"nope"}}}"#).unwrap();
+        assert_eq!(load_mappings(ok.to_str().unwrap()).unwrap().len(), 1);
+        assert!(load_mappings(bad.to_str().unwrap()).is_err());
+        assert!(load_mappings(dir.join("missing.json").to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

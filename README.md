@@ -15,7 +15,7 @@ It is meant as a simple, free bridge for using a MIDI controller (e.g. AeroBand 
 - Emits either typed text, a named key, or a hotkey combo.
 - Runs in `--learn` mode to print incoming notes so you can build a mapping.
 
-> Note: The AeroBand device probed during setup emitted some noisy `note=0` / multi-channel chatter. The app ignores `note=0` and supports debounce/velocity/channel filters.
+> Note: The AeroBand device probed during setup emitted some noisy `note=0` / multi-channel chatter. Add `"ignored_notes": [0]` to your config to drop it; debounce/velocity/channel filters are also supported.
 
 ## Requirements
 
@@ -141,6 +141,8 @@ Pass a config with `--config <file>`. If `--config` is not given, the app looks 
 - `port` (string, optional): MIDI input port name substring to select (e.g. `"AeroBand Midi"`). CLI `--port` overrides this.
 - `min_velocity` (number, optional, default `1`): ignore `note_on` events with velocity <= this value.
 - `debounce_ms` (number, optional, default `80`): ignore repeated hits of the same note within this window (helps noisy/chordy controllers).
+- `hold_timeout_ms` (number, optional, default `30000`): a held modifier (`hold` mapping) with no activity for this long is released, in case its `note_off` was lost. Playing any key while it is held restarts the timer.
+- `ignored_notes` (array of 0-127, optional, default none): notes dropped before anything else, e.g. `[0]` for the AeroBand's note-0 chatter.
 - `channel` (number 0-15, optional): global filter; only accept events from this MIDI channel. Omit for any channel.
 - `mappings` (object, required for typing mode): map of MIDI event key -> action.
 
@@ -214,6 +216,12 @@ This gives full text entry plus navigation and shortcuts, while keeping the ment
 3. Copy `mapping.full-keyboard.template.json` to `mapping.json`.
 4. Replace template keys with your real `channel:note` keys, keeping the action layout you like.
 5. Start with 2-3 strings only, then expand.
+
+## Live reload, safety and disconnects
+
+- The config file is watched; saving it reloads the **mappings** without restarting. An invalid file is reported and the previous mappings stay active. Other settings (`port`, filters, timeouts) need a restart. Held modifiers survive a reload.
+- Typing mode checks at startup that the OS allows key injection (macOS Accessibility) and refuses to start with a clear message if not. `--learn` never needs it.
+- If the MIDI device disappears, held modifiers are released, a message is printed and the tool exits.
 
 ## Initial testing checklist (recommended)
 
