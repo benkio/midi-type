@@ -84,7 +84,14 @@ Caveats:
 
 ## Files to know
 
-- `src/main.rs` - main implementation (CLI, config parsing, MIDI callback, mapping, emit logic)
+- `src/main.rs` - CLI args, port selection, wiring/I-O loop
+- `src/config.rs` - config schema, mapping-key parsing, validation (key names resolved at load time; duplicates rejected)
+- `src/midi.rs` - raw MIDI decoding + velocity/channel filter (pure)
+- `src/engine.rs` - debounce + held-modifier state machine (pure; time injected)
+- `src/keys.rs` - key-name -> `enigo::Key`
+- `src/emit.rs` - key injection (modifiers always released on error)
+
+Run `cargo test` (unit tests cover all modules except `emit`, which needs a real keyboard).
 - `shell.nix` - dev shell (macOS + Linux; adds `alsa-lib` on Linux)
 - `README.md` - usage and config docs
 - `mapping.example.json` - minimal example
@@ -145,8 +152,7 @@ cargo run -- --config ./mapping.dvorak.json --port "AeroBand Midi"
 2. Add a `--dry-run` mode (print actions, no key injection).
 3. Add optional stuck-note/modifier timeout safety.
 4. Add layer/toggle modifiers (if desired) in addition to hold.
-5. Add tests for config parsing / mapping-key parsing / chord matching logic once implemented.
-6. Consider splitting `main.rs` into modules (`config`, `midi`, `emit`, `mapping`) as features grow.
+5. Add chord-matching tests once implemented (put the logic in `engine.rs`; it is already testable with an injected clock).
 
 ## Notes for chord implementation (future)
 
