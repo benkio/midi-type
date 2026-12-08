@@ -12,7 +12,7 @@ It is meant as a simple, free bridge for using a MIDI controller (e.g. AeroBand 
 
 - Listens to a MIDI input port.
 - On `note_on` (velocity > threshold), looks up the event in a JSON mapping.
-- Emits either typed text, a named key, or a hotkey combo.
+- Emits either typed text, a named key, a hotkey combo, or holds a modifier while a note is down.
 - Runs in `--learn` mode to print incoming notes so you can build a mapping.
 
 > Note: The AeroBand device probed during setup emitted some noisy `note=0` / multi-channel chatter. Add `"ignored_notes": [0]` to your config to drop it; debounce/velocity/channel filters are also supported.
@@ -36,11 +36,21 @@ It is meant as a simple, free bridge for using a MIDI controller (e.g. AeroBand 
 
 ## Project layout
 
-- `src/main.rs` - CLI + MIDI listener + key injection
+- `src/main.rs` - CLI args, port selection, main I/O loop
+- `src/config.rs` - config schema, mapping-key parsing, validation
+- `src/midi.rs` - raw MIDI decoding and velocity/channel/ignored-note filter
+- `src/engine.rs` - debounce and held-modifier state machine
+- `src/keys.rs` - key names -> `enigo` keys
+- `src/emit.rs` - key injection
+- `src/watch.rs` - config file change detection (live reload)
+- `spec/` - Allium behavioural specs (`midi-type-core.allium`, `midi-type-guitar.allium`)
 - `shell.nix` - dev shell (Rust toolchain + pkg-config + Linux ALSA deps)
 - `mapping.example.json` - small example config
-- `mapping.full-keyboard.template.json` - template for a full keyboard-style layout (must be adapted to learned notes)
+- `mapping.dvorak.json` - a fuller dvorak-style guitar layout using modifier holds (a working draft; adapt to your learned notes)
+- `HANDOFF.md` - notes for continuing development
 - `Cargo.toml` - Rust dependencies
+
+Run the unit tests with `cargo test`. CI runs them on pushes to `main` and on pull requests; pushing a `v*` tag builds Linux/macOS release binaries.
 
 ## Development shell
 
@@ -126,11 +136,14 @@ Pass a config with `--config <file>`. If `--config` is not given, the app looks 
   "port": "AeroBand Midi",
   "min_velocity": 1,
   "debounce_ms": 80,
+  "hold_timeout_ms": 30000,
+  "ignored_notes": [0],
   "mappings": {
     "5:64": { "key": "space" },
     "4:59": { "text": "a" },
     "3:55": { "text": "b" },
     "0:40": { "key": "enter" },
+    "0:41": { "hold": "shift" },
     "5:65": { "hotkey": ["meta", "c"] }
   }
 }
@@ -177,6 +190,11 @@ Each mapping value can be:
   ```json
   "5:65": { "hotkey": ["meta", "c"] }
   ```
+- Modifier hold (held while the note is down; applies to other notes played meanwhile):
+  ```json
+  "0:41": { "hold": "shift" }
+  ```
+  Supported: `shift`, `ctrl/control`, `alt/option`, `meta/cmd/command/super/win`. Released on `note_off` (or `note_on` with velocity 0), after `hold_timeout_ms` of inactivity, or on device disconnect. A mapping must have exactly one of `text`, `key`, `hotkey`, `hold`; unknown fields and duplicate mappings are rejected at load.
 
 Supported key names (case-insensitive) include:
 `enter/return`, `space`, `tab`, `backspace`, `delete`, `esc/escape`, `up/down/left/right`, `home`, `end`, `pageup`, `pagedown`, `shift`, `ctrl/control`, `alt/option`, `meta/cmd/command/super/win`, `capslock`, `f1`-`f12`.
@@ -205,15 +223,15 @@ This gives full text entry plus navigation and shortcuts, while keeping the ment
 ### Important caveats
 
 - **You must learn real `channel:note` values first.** Do not assume channel 0 is low E; devices/firmware vary. Use `--learn` and press frets per string.
-- The included `mapping.full-keyboard.template.json` is a **template only** (placeholder `channel:note` keys). Copy it and replace keys with learned values.
-- This tool emits key presses on `note_on`; it does **not** implement true modifier hold/layers, key repeat, or key-up behavior. Hotkeys like `{ "hotkey": ["meta","c"] }` work, but "hold Shift while playing notes" is not supported.
+- The included `mapping.dvorak.json` is a **working draft** for one specific guitar. Copy it and replace keys with your learned values.
+- Keys are emitted on `note_on`; there is no key repeat or key-up behavior. Modifiers can be held with `{ "hold": "shift" }` (physical hold only: no sticky/toggle layers, and it relies on the device sending `note_off`; stuck modifiers are released by `hold_timeout_ms`). Modifier effect on symbols depends on OS/keyboard layout.
 - "Full keyboard replacement" is realistic for macro/text entry, but for heavy typing a normal keyboard is still better ergonomically.
 
 ### Recommended workflow
 
 1. Run `--learn`.
 2. For each string, pluck open + frets you plan to use and record `channel:note`.
-3. Copy `mapping.full-keyboard.template.json` to `mapping.json`.
+3. Copy `mapping.dvorak.json` (or `mapping.example.json`) to `mapping.json`.
 4. Replace template keys with your real `channel:note` keys, keeping the action layout you like.
 5. Start with 2-3 strings only, then expand.
 
@@ -227,7 +245,7 @@ This gives full text entry plus navigation and shortcuts, while keeping the ment
 
 1. Confirm the device is visible as a MIDI port (`--list`).
 2. Run `--learn` and press each control you want to use; record the `ch:note` keys.
-3. Copy `mapping.example.json` to `mapping.json` (or start from `mapping.full-keyboard.template.json`) and replace keys/actions.
+3. Copy `mapping.example.json` to `mapping.json` (or start from `mapping.dvorak.json`) and replace keys/actions.
 4. Focus a text editor / input field.
 5. Run with `--config ./mapping.json` and verify mapped notes type as expected.
 6. If nothing types on macOS, re-check Accessibility/Input Monitoring permissions for the terminal app.
@@ -246,5 +264,5 @@ This gives full text entry plus navigation and shortcuts, while keeping the ment
 - Add a `--dry-run` mode (show actions without typing).
 - Add support for CC messages / velocity-based actions.
 - Add a Wayland backend (`wtype`/`ydotool`) behind a config/feature flag.
-- Add real modifier/layer state (hold shift/ctrl) for full keyboard emulation.
+- Add chord mapping (simultaneous notes -> action) and sticky/toggle layers.
 - Package as a Nix flake app.

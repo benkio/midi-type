@@ -72,7 +72,7 @@ Supported named keys include:
 
 ## Hold-modifier behavior (implemented)
 
-Implemented in `src/main.rs`:
+Implemented in `src/engine.rs` (wired up in `src/main.rs`):
 - Handles `note_off` and `note_on vel=0` as release
 - `hold` mappings are tracked in `held_mods` keyed by `(channel,note)`
 - While held, non-hold actions are emitted with those modifiers pressed
@@ -83,6 +83,12 @@ Caveats:
 - Depends on device sending note_off reliably
 - Stuck modifiers are released by `hold_timeout_ms` (sliding) and on device disconnect
 - Modifier behavior for symbols depends on OS/layout
+
+## Live reload, permission check, disconnects
+
+- `src/watch.rs` polls the config file; a valid change reloads **mappings only** (held modifiers survive); an invalid file keeps the previous mappings. Other settings need a restart.
+- Typing mode refuses to start without OS key-injection permission; `--learn` skips the check.
+- If the MIDI port disappears, held modifiers are released and the process exits with an error.
 
 ## Specs
 
@@ -99,10 +105,11 @@ Caveats:
 - `src/emit.rs` - key injection (modifiers always released on error)
 
 Run `cargo test` (unit tests cover all modules except `emit`, which needs a real keyboard).
-- `shell.nix` - dev shell (macOS + Linux; adds `alsa-lib` on Linux)
-- `README.md` - usage and config docs
 - `mapping.example.json` - minimal example
 - `mapping.dvorak.json` - user-customized dvorak/guitar mapping (real working draft)
+- `shell.nix` - dev shell (macOS + Linux; adds `alsa-lib` on Linux)
+- `README.md` - usage and config docs
+- `.github/workflows/` - CI (`cargo test`) and tag-triggered release builds
 - `Cargo.toml` / `Cargo.lock` - deps
 
 ## How to run / develop
@@ -157,8 +164,8 @@ cargo run -- --config ./mapping.dvorak.json --port "AeroBand Midi"
 
 1. **Chord mapping (feature request / issue):** map simultaneous note combinations (e.g. C major chord) to actions (e.g. `Ctrl+C`).
 2. Add a `--dry-run` mode (print actions, no key injection).
-4. Add layer/toggle modifiers (if desired) in addition to hold.
-5. Add chord-matching tests once implemented (put the logic in `engine.rs`; it is already testable with an injected clock).
+3. Add layer/toggle modifiers (if desired) in addition to hold.
+4. Add chord-matching tests once implemented (put the logic in `engine.rs`; it is already testable with an injected clock).
 
 ## Notes for chord implementation (future)
 
